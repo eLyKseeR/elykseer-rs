@@ -18,6 +18,8 @@ pkgs.buildEnv {
     # dependency audit: advisories, licenses, sources (deny.toml)
     cargo-deny
     stdenv.cc
+    # keyring of the meta data: tools and shell tests run gpg
+    gnupg
     # actions/checkout and the other actions run on node
     nodejs
     # image.yaml: docker CLI with buildx, and the tools of the daemon discovery

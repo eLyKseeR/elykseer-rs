@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::assembly::{AidT, BlockInformation, KeyInformation, assembly_get_content};
+use crate::assembly::{AidT, BlockInformation, KeyInformation};
 use crate::common::configuration::Configuration;
 use crate::common::cstdio::BufferPlain;
 use crate::common::filesupport::FileInformation;
@@ -65,7 +65,8 @@ struct WriteQueue {
 pub struct AssemblyCache {
     acenvs: Vec<EnvironmentReadable>,
     acsize: usize,
-    acwriteenv: EnvironmentWritable,
+    /// `None`: a read-only cache, it refuses every write
+    acwriteenv: Option<EnvironmentWritable>,
     acconfig: Arc<Configuration>,
     acwriteq: WriteQueue,
     acreadq: ReadQueue,
@@ -77,11 +78,19 @@ pub struct AssemblyCache {
 impl AssemblyCache {
     /// Coq: prepare_assemblycache
     pub fn prepare(c: Arc<Configuration>, size: usize) -> Self {
-        let write_env = EnvironmentWritable::initial_environment(Arc::clone(&c));
+        Self::prepare_with(c, size, true)
+    }
+
+    /// A cache for restoring: no write buffer is allocated.
+    pub fn prepare_readonly(c: Arc<Configuration>, size: usize) -> Self {
+        Self::prepare_with(c, size, false)
+    }
+
+    fn prepare_with(c: Arc<Configuration>, size: usize, writeable: bool) -> Self {
         AssemblyCache {
             acenvs: Vec::new(),
             acsize: size,
-            acwriteenv: write_env,
+            acwriteenv: writeable.then(|| EnvironmentWritable::initial_environment(Arc::clone(&c))),
             acwriteq: WriteQueue { wqueue: Vec::new() },
             acreadq: ReadQueue { rqueue: Vec::new() },
             acfbstore: FBlockListStore::init(Arc::clone(&c)),
@@ -94,7 +103,7 @@ impl AssemblyCache {
     /// Coq: enqueue_write_request
     pub fn enqueue_write_request(mut self, req: WriteQueueEntity) -> (bool, Self) {
         let ln = self.acwriteq.wqueue.len();
-        if ln >= QSIZE {
+        if ln >= QSIZE || self.acwriteenv.is_none() {
             (false, self)
         } else {
             self.acwriteq.wqueue.push(req);
@@ -193,96 +202,109 @@ impl AssemblyCache {
         }
     }
 
-    /// Coq: run_read_requests
+    /// Coq: run_read_requests. A request that cannot be served (assembly not
+    /// restorable, empty read, checksum mismatch) is returned in the second
+    /// list; the others are served all the same.
     fn run_read_requests(
         &mut self,
         reqs: Vec<ReadQueueEntity>,
-        mut res: Vec<ReadQueueResult>,
-    ) -> Vec<ReadQueueResult> {
+    ) -> (Vec<ReadQueueResult>, Vec<ReadQueueEntity>) {
+        let mut res = Vec::new();
+        let mut failed = Vec::new();
         for req in reqs {
             let rqrlen = req.rqrlen;
             let rqapos = req.rqapos;
-            match self.ensure_assembly(&req.rqaid) {
-                None => return res,
-                Some(env) => {
-                    let mut buf = BufferPlain::buffer_create(rqrlen);
-                    let n = assembly_get_content(&env.cur_buffer, rqrlen, rqapos, &mut buf);
-                    // the checksum catches a metadata entry that points to the wrong place
-                    let ok = n > 0
-                        && (req.rqchecksum.is_empty() || buf.calc_checksum() == req.rqchecksum);
-                    if ok {
-                        res.push(ReadQueueResult {
-                            readrequest: req,
-                            rresult: buf,
-                        });
-                    }
-                }
+            let Some(env) = self.ensure_assembly(&req.rqaid) else {
+                failed.push(req);
+                continue;
+            };
+            let mut buf = BufferPlain::buffer_create(rqrlen);
+            let n = env.cur_buffer.get_content(rqrlen, rqapos, &mut buf);
+            // the checksum catches a metadata entry that points to the wrong place
+            if n > 0 && (req.rqchecksum.is_empty() || buf.calc_checksum() == req.rqchecksum) {
+                res.push(ReadQueueResult {
+                    readrequest: req,
+                    rresult: buf,
+                });
+            } else {
+                failed.push(req);
             }
         }
-        res
+        (res, failed)
     }
 
-    /// Coq: run_write_requests
-    fn run_write_requests(self, reqs: Vec<WriteQueueEntity>) -> Self {
-        let mut ac = self;
+    /// Coq: run_write_requests. `None`: an assembly could not be written and
+    /// the cache must be discarded.
+    fn run_write_requests(mut self, reqs: Vec<WriteQueueEntity>) -> Option<Self> {
         for req in reqs {
-            let fhash = req.qfhash.clone();
-            let fpos = req.qfpos;
-            let (env, (bi, kis)) = ac.acwriteenv.backup(&fhash, fpos, &req.qbuffer);
+            let fhash = req.qfhash;
+            let (env, (bi, kis)) =
+                self.acwriteenv
+                    .take()?
+                    .backup(&fhash, req.qfpos, &req.qbuffer)?;
             if let Some((aid, ki)) = kis {
-                ac.ackstore = ac.ackstore.add(&aid, ki);
+                self.ackstore = self.ackstore.add(&aid, ki);
             }
-            ac.acfbstore = ac.acfbstore.add(&fhash, bi);
-            ac.acwriteenv = env;
-            ac.acwriteq.wqueue.clear();
+            self.acfbstore = self.acfbstore.add(&fhash, bi);
+            self.acwriteenv = Some(env);
         }
-        ac
+        Some(self)
     }
 
-    /// Coq: iterate_read_queue
-    pub fn iterate_read_queue(mut self) -> (Vec<ReadQueueResult>, Self) {
+    /// Coq: iterate_read_queue — the successful results only
+    pub fn iterate_read_queue(self) -> (Vec<ReadQueueResult>, Self) {
+        let (res, _failed, ac) = self.iterate_read_queue_report();
+        (res, ac)
+    }
+
+    /// Coq: iterate_read_queue_report — results and failed requests
+    pub fn iterate_read_queue_report(
+        mut self,
+    ) -> (Vec<ReadQueueResult>, Vec<ReadQueueEntity>, Self) {
         let rq = std::mem::take(&mut self.acreadq.rqueue);
-        if rq.is_empty() {
-            (Vec::new(), self)
-        } else {
-            let res = self.run_read_requests(rq, Vec::new());
-            (res, self)
-        }
+        let (res, failed) = self.run_read_requests(rq);
+        (res, failed, self)
     }
 
     /// Coq: iterate_write_queue
-    pub fn iterate_write_queue(mut self) -> Self {
+    pub fn iterate_write_queue(mut self) -> Option<Self> {
         let wq = std::mem::take(&mut self.acwriteq.wqueue);
-        if wq.is_empty() {
-            self
-        } else {
-            self.run_write_requests(wq)
-        }
+        self.run_write_requests(wq)
     }
 
-    /// Coq: flush — finalise and recreate writable environment, extract chunks
-    pub fn flush(mut self) -> Self {
-        match self.acwriteenv.finalise_and_recreate_assembly() {
-            None => self,
+    /// Coq: flush — finalise and recreate writable environment, extract chunks.
+    /// `None`: a non-empty assembly could not be written.
+    pub fn flush(mut self) -> Option<Self> {
+        let Some(env) = &self.acwriteenv else {
+            return Some(self);
+        };
+        match env.finalise_and_recreate_assembly() {
+            // an empty assembly needs no finalising
+            None => (env.cur_assembly.apos == 0).then_some(self),
             Some((env, (aid, ki))) => {
                 self.ackstore = self.ackstore.add(&aid, ki);
                 self.acenvs.clear();
-                self.acwriteenv = env;
-                self
+                self.acwriteenv = Some(env);
+                Some(self)
             }
         }
     }
 
-    /// Coq: close — terminate cache: finalise writable environment
-    pub fn close(mut self) -> Self {
-        match self.acwriteenv.finalise_assembly() {
-            None => self,
+    /// Coq: close — terminate cache: finalise writable environment.
+    /// `None`: a non-empty assembly could not be written.
+    pub fn close(mut self) -> Option<Self> {
+        let Some(env) = &self.acwriteenv else {
+            return Some(self);
+        };
+        match env.finalise_assembly() {
+            None => (env.cur_assembly.apos == 0).then_some(self),
             Some((aid, ki)) => {
                 self.ackstore = self.ackstore.add(&aid, ki);
                 self.acenvs.clear();
-                self.acwriteenv =
-                    EnvironmentWritable::initial_environment(Arc::clone(&self.acconfig));
-                self
+                self.acwriteenv = Some(EnvironmentWritable::initial_environment(Arc::clone(
+                    &self.acconfig,
+                )));
+                Some(self)
             }
         }
     }

@@ -2,6 +2,34 @@
 
 The version number is the version of the specification ([elykseer-ml](https://github.com/eLyKseeR/elykseer-ml)) that this implementation follows.
 
+## [0.12.0] - unreleased
+
+Aligned with elykseer-ml 0.12.0 (commit 376d4b7). Meta data and chunks are interchangeable with elykseer-ml 0.12.0.
+
+### Incompatible
+
+- the meta data is encrypted and the names of its entries are hidden. A database of an earlier version is not read: back up again into a new database. Restore an old database with the old version
+- every identity needs a keyring (`lxr_keyring init`) with two recipients, and `lxr_backup` and `lxr_restore` need the fingerprint of its signer (`--signer` or `LXR_SIGNER`). The program `gpg` is required
+- library API: `EnvironmentWritable::backup`, `AssemblyCache::iterate_write_queue`, `flush`, `close` and the `Processor` functions that write return `Option`; `None` means the state must be discarded. The meta data functions take a `MetaDb`
+
+### Add
+
+- `lxr_keyring`: `init`, `show`, `recipients`
+- directory listings: a backup records what each directory contains and the attributes of each entry. Empty files can be restored
+- `lxr_backup --repair` replaces directory listings that cannot be read; without it they stop the writing of file meta data
+- decrypted assemblies are held sealed in memory (linear, AES-256-CTR under a key per process)
+
+### Change
+
+- no random header in new assemblies, data starts at apos 0; existing chunks restore unchanged
+- restoring uses a cache without write buffer
+- a read request that cannot be served no longer stops the others
+- `lxr_restore` exits with code 1 (was 2) if the output directory does not exist
+
+### Fix
+
+- **data loss:** if a full assembly could not be written during a backup, blocks were recorded with size 0 and the meta data was saved. `lxr_backup` now aborts, saves no meta data and exits with code 1
+
 ## [0.10.3] - unreleased
 
 Aligned with elykseer-ml 0.10.3. Chunks are now interchangeable with elykseer-ml 0.10.1 and later.

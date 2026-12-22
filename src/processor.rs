@@ -47,53 +47,43 @@ impl Processor {
         Processor { config: c, cache }
     }
 
+    /// A processor for restoring only: its cache refuses writes.
+    pub fn prepare_readonly(c: Arc<Configuration>) -> Self {
+        let cache = AssemblyCache::prepare_readonly(Arc::clone(&c), CACHE_SZ);
+        Processor { config: c, cache }
+    }
+
     // -----------------------------------------------------------------------
     // Methods section
     // -----------------------------------------------------------------------
 
-    /// Coq: backup_block
-    pub fn backup_block(self, wqe: WriteQueueEntity) -> Self {
-        let (ok, cache) = self.cache.enqueue_write_request(wqe.clone());
+    /// Coq: backup_block. `None`: the block could not be taken; the state
+    /// must be discarded. The same holds for the functions below.
+    pub fn backup_block(self, wqe: WriteQueueEntity) -> Option<Self> {
+        let Processor { config, cache } = self;
+        let (ok, cache) = cache.enqueue_write_request(wqe.clone());
         if ok {
-            Processor {
-                config: self.config,
-                cache,
-            }
-        } else {
-            // queue is full — iterate first, then try again
-            let cache = cache.iterate_write_queue();
-            let (ok2, cache) = cache.enqueue_write_request(wqe);
-            if ok2 {
-                Processor {
-                    config: self.config,
-                    cache,
-                }
-            } else {
-                // bad bad — return unchanged
-                Processor {
-                    config: self.config,
-                    cache,
-                }
-            }
+            return Some(Processor { config, cache });
         }
+        // queue is full — iterate first, then try again
+        let (ok, cache) = cache.iterate_write_queue()?.enqueue_write_request(wqe);
+        ok.then_some(Processor { config, cache })
     }
 
     /// Coq: run_write_requests
-    pub fn run_write_requests(self) -> Self {
-        let cache = self.cache.iterate_write_queue();
-        Processor {
+    pub fn run_write_requests(self) -> Option<Self> {
+        Some(Processor {
+            cache: self.cache.iterate_write_queue()?,
             config: self.config,
-            cache,
-        }
+        })
     }
 
     /// Coq: close
-    pub fn close(self) -> Self {
-        let cache = self.cache.close();
-        Processor {
+    pub fn close(self) -> Option<Self> {
+        Some(Processor {
+            cache: self.cache.close()?,
             config: self.config,
-            cache,
-        }
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -180,14 +170,14 @@ impl Processor {
         tgtfbs: &[BlockInformation],
         fhash: &str,
         fp: &mut cstdio::Fptr,
-    ) -> (Self, bool) {
+    ) -> Option<(Self, bool)> {
         for fb in tgtfbs {
             if !fp.seek_to(fb.filepos) {
                 self.config.trace.log(
                     LogLevel::Warning,
                     &format!("failed to fseek in file: {}", fhash),
                 );
-                return (self, false);
+                return Some((self, false));
             }
             let Some(b) = Self::read_block(fp, fb) else {
                 self.config.trace.log(
@@ -197,7 +187,7 @@ impl Processor {
                         fhash
                     ),
                 );
-                return (self, false);
+                return Some((self, false));
             };
 
             // deduplication level 2: compare block checksums
@@ -214,26 +204,30 @@ impl Processor {
                     qfhash: fhash.to_string(),
                     qfpos: fb.filepos,
                     qbuffer: b,
-                });
+                })?;
             }
         }
-        (self, true)
+        Some((self, true))
     }
 
     /// Coq: open_file_backup — open file and back up its blocks.
     /// The flag is `false` if the file could not be opened or read; its
     /// file information is then not recorded, so no metadata is written
     /// for it.
-    fn open_file_backup(self, fi: &FileInformation, tgtfbs: &[BlockInformation]) -> (Self, bool) {
+    fn open_file_backup(
+        self,
+        fi: &FileInformation,
+        tgtfbs: &[BlockInformation],
+    ) -> Option<(Self, bool)> {
         let Some(mut fptr) = cstdio::fopen(&fi.fname, cstdio::READ_MODE) else {
             self.config.trace.log(
                 LogLevel::Warning,
                 &format!("failed to open file: {}", fi.fname),
             );
-            return (self, false);
+            return Some((self, false));
         };
 
-        let (mut proc, ok) = self.rec_file_backup_inner(tgtfbs, &fi.fhash, &mut fptr);
+        let (mut proc, ok) = self.rec_file_backup_inner(tgtfbs, &fi.fhash, &mut fptr)?;
         let closed = cstdio::fclose(fptr).is_some();
         if ok {
             proc.config.trace.log(
@@ -249,11 +243,11 @@ impl Processor {
                 &format!("block backup failed of file: {}", fi.fname),
             );
         }
-        (proc, ok)
+        Some((proc, ok))
     }
 
     /// Coq: file_backup — back up a file with deduplication
-    pub fn file_backup<F, G>(self, find_fchecksum: F, find_fblocks: G, fp: &Path) -> Self
+    pub fn file_backup<F, G>(self, find_fchecksum: F, find_fblocks: G, fp: &Path) -> Option<Self>
     where
         F: Fn(&str) -> Option<String>,
         G: Fn(&str) -> Vec<BlockInformation>,
@@ -272,7 +266,7 @@ impl Processor {
                 LogLevel::Info,
                 &format!("file content checksum identical to meta data: {}", fname),
             );
-            return self;
+            return Some(self);
         }
 
         let curbs = find_fblocks(&fi.fhash);
@@ -281,7 +275,7 @@ impl Processor {
         // In Coq a failed file yields the processor from before the file. Here
         // the processor is consumed, so the blocks queued so far stay; without
         // file information they are reported when the metadata is written.
-        let (proc, _ok) = self.open_file_backup(&fi, &tgtbs);
+        let (proc, _ok) = self.open_file_backup(&fi, &tgtbs)?;
         proc.run_write_requests()
     }
 
@@ -475,14 +469,16 @@ mod tests {
         let planned = Processor::prepare_blocks(&[], 2000);
         assert_eq!(planned.len(), 1);
 
-        let (proc, ok) = Processor::prepare(Arc::clone(&c)).open_file_backup(&fi, &planned);
+        let (proc, ok) = Processor::prepare(Arc::clone(&c))
+            .open_file_backup(&fi, &planned)
+            .unwrap();
         assert!(!ok, "a short read must fail the file");
         assert!(proc.cache.acfistore.find(&fi.fname).is_none());
         assert_eq!(proc.cache.write_queue_len(), 0);
 
         // the same file with matching blocks succeeds
         let planned = Processor::prepare_blocks(&[], fi.fsize);
-        let (proc, ok) = proc.open_file_backup(&fi, &planned);
+        let (proc, ok) = proc.open_file_backup(&fi, &planned).unwrap();
         assert!(ok, "backup of a readable file must succeed");
         assert!(proc.cache.acfistore.find(&fi.fname).is_some());
         assert_eq!(proc.cache.write_queue_len(), 1);

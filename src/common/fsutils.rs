@@ -91,3 +91,17 @@ pub fn check_private_file(path: &Path) -> Result<(), String> {
     let _ = path;
     Ok(())
 }
+
+/// Create `dir` (and parents) with mode 0700 and make sure `dir` itself is
+/// 0700 even if it existed before.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    create_dir_all_mode(dir, PRIVATE_DIR_MODE)
+        .map_err(|e| format!("cannot create directory {}: {}", dir.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+            .map_err(|e| format!("cannot set permissions of {}: {}", dir.display(), e))?;
+    }
+    Ok(())
+}

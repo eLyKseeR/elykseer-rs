@@ -2,19 +2,23 @@
 set -euo pipefail
 
 # Round-trip test: backup → restore → verify for various file sizes and nchunks.
+# Needs gpg.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Build both binaries
+# Build the binaries
 echo "Building binaries..."
-cargo build --release --bin lxr_backup --bin lxr_restore --manifest-path "$PROJECT_DIR/Cargo.toml"
+cargo build --release --bins --manifest-path "$PROJECT_DIR/Cargo.toml"
 
 LXR_BACKUP="$PROJECT_DIR/target/release/lxr_backup"
 LXR_RESTORE="$PROJECT_DIR/target/release/lxr_restore"
 
+. "$SCRIPT_DIR/gpg_setup.sh"
+setup_gpg
+
 TMPBASE="$(mktemp -d)"
-trap 'rm -rf "$TMPBASE"' EXIT
+trap 'rm -rf "$TMPBASE"; stop_gpg' EXIT
 
 FILE_SIZES=(0 120 1048576 12582832 25165961)   # 0, 120, 1M, 12M-80, 24M+137
 SIZE_LABELS=("0B" "120B" "1M" "12M" "24M")
@@ -53,6 +57,9 @@ for nc in "${NCHUNKS_LIST[@]}"; do
 
     ORIG_CKSUM="$(sha256 "$SRC_FILE")"
 
+    "$PROJECT_DIR/target/release/lxr_keyring" init -d "$DB_DIR" -i "rt_test" \
+      --recipient "$SIGNER" --recipient "$RECOVERY" > /dev/null
+
     # Backup
     if ! "$LXR_BACKUP" -x "$CHUNK_DIR" -d "$DB_DIR" -n "$nc" -i "rt_test" "$SRC_FILE" \
          > "$TMPBASE/$TEST_ID/backup.log" 2>&1; then
@@ -65,13 +72,6 @@ for nc in "${NCHUNKS_LIST[@]}"; do
     # Restore (the number of chunks is read from the key information)
     if ! "$LXR_RESTORE" -x "$CHUNK_DIR" -d "$DB_DIR" -i "rt_test" -o "$OUT_DIR" "$SRC_FILE" \
          > "$TMPBASE/$TEST_ID/restore.log" 2>&1; then
-      # An empty file has no blocks, so no metadata is written for it
-      # (as in elykseer-ml) and it cannot be restored.
-      if [ "$sz" -eq 0 ]; then
-        echo "SKIP  nchunks=$nc  size=$label  (empty file — no data to restore)"
-        TOTAL=$((TOTAL - 1))
-        continue
-      fi
       echo "FAIL  nchunks=$nc  size=$label  (restore failed)"
       cat "$TMPBASE/$TEST_ID/restore.log"
       FAIL=$((FAIL + 1))

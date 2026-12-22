@@ -191,7 +191,7 @@ mod empty_queue_tests {
     fn iterate_empty_write_queue_is_identity() {
         let c = test_config("emptywrt");
         let ac = AssemblyCache::prepare(c, 3);
-        let ac2 = ac.iterate_write_queue();
+        let ac2 = ac.iterate_write_queue().unwrap();
         assert_eq!(ac2.write_queue_len(), 0);
     }
 }
@@ -314,7 +314,7 @@ mod write_flush_tests {
         assert!(ok);
         assert_eq!(ac.write_queue_len(), 1);
 
-        let ac = ac.iterate_write_queue();
+        let ac = ac.iterate_write_queue().unwrap();
         assert_eq!(ac.write_queue_len(), 0);
 
         // fblock store should have the block
@@ -342,10 +342,10 @@ mod write_flush_tests {
         };
         let (ok, ac) = ac.enqueue_write_request(req);
         assert!(ok);
-        let ac = ac.iterate_write_queue();
+        let ac = ac.iterate_write_queue().unwrap();
 
         // Now flush
-        let ac = ac.flush();
+        let ac = ac.flush().unwrap();
 
         // Key store should now have at least one entry
         // (the aid from the finalised assembly)
@@ -370,9 +370,9 @@ mod write_flush_tests {
         };
         let (ok, ac) = ac.enqueue_write_request(req);
         assert!(ok);
-        let ac = ac.iterate_write_queue();
+        let ac = ac.iterate_write_queue().unwrap();
 
-        let ac = ac.close();
+        let ac = ac.close().unwrap();
 
         // Key store should have the finalised assembly key
         assert!(!ac.ackstore.entries.is_empty());
@@ -411,7 +411,7 @@ mod round_trip_tests {
         };
         let (ok, ac) = ac.enqueue_write_request(req);
         assert!(ok);
-        let ac = ac.iterate_write_queue();
+        let ac = ac.iterate_write_queue().unwrap();
 
         // Get the block info
         let blocks = ac.acfbstore.find_all("roundtrip.dat");
@@ -419,7 +419,7 @@ mod round_trip_tests {
         let bi = blocks[0].clone();
 
         // Close to finalise
-        let ac = ac.close();
+        let ac = ac.close().unwrap();
 
         // Verify key was stored
         assert!(!ac.ackstore.entries.is_empty());
@@ -469,9 +469,9 @@ mod read_checksum_tests {
             qbuffer: content.clone(),
         });
         assert!(ok);
-        let ac = ac.iterate_write_queue();
+        let ac = ac.iterate_write_queue().unwrap();
         let bi = ac.acfbstore.find_all("f")[0].clone();
-        (ac.close(), bi, content, chunk_dir)
+        (ac.close().unwrap(), bi, content, chunk_dir)
     }
 
     fn read(ac: AssemblyCache, bi: &BlockInformation, checksum: &str) -> Vec<ReadQueueResult> {
@@ -503,11 +503,80 @@ mod read_checksum_tests {
     }
 
     #[test]
+    fn unreadable_request_does_not_stop_the_batch() {
+        let (mut ac, bi, content, dir) = written("cks_batch");
+        for aid in ["0".repeat(64), bi.blockaid.clone()] {
+            let (ok, next) = ac.enqueue_read_request(ReadQueueEntity {
+                rqaid: aid,
+                rqapos: bi.blockapos,
+                rqrlen: bi.blocksize,
+                rqfpos: 0,
+                rqchecksum: bi.bchecksum.clone(),
+            });
+            assert!(ok);
+            ac = next;
+        }
+        let (res, failed, _ac) = ac.iterate_read_queue_report();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].rresult.data(), content.data());
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].rqaid, "0".repeat(64));
+        cleanup_dir(&dir);
+    }
+
+    #[test]
     fn wrong_position_is_caught_by_the_checksum() {
         let (ac, mut bi, _, dir) = written("cks_pos");
         bi.blockapos += 1;
         let checksum = bi.bchecksum.clone();
         assert!(read(ac, &bi, &checksum).is_empty());
         cleanup_dir(&dir);
+    }
+}
+
+// ===========================================================================
+// Failures (Coq: run_write_requests, flush, close return None)
+// ===========================================================================
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    fn request() -> WriteQueueEntity {
+        WriteQueueEntity {
+            qfhash: "f".to_string(),
+            qfpos: 0,
+            qbuffer: BufferPlain::buffer_create(128),
+        }
+    }
+
+    #[test]
+    fn an_unwritable_assembly_discards_the_cache() {
+        // the chunk directory is a file: no chunk can be written
+        let path = "/tmp/elykseer_ac_test_unwritable";
+        cleanup_dir(path);
+        std::fs::write(path, b"x").unwrap();
+
+        let ac = AssemblyCache::prepare(test_config("unwritable"), 3);
+        let (ok, ac) = ac.enqueue_write_request(request());
+        assert!(ok);
+        assert!(ac.iterate_write_queue().unwrap().close().is_none());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_empty_assembly_needs_no_finalising() {
+        let ac = AssemblyCache::prepare(test_config("empty_close"), 3);
+        let ac = ac.flush().unwrap().close().unwrap();
+        assert!(ac.ackstore.entries.is_empty());
+    }
+
+    #[test]
+    fn a_readonly_cache_refuses_writes() {
+        let ac = AssemblyCache::prepare_readonly(test_config("readonly"), 3);
+        let (ok, ac) = ac.enqueue_write_request(request());
+        assert!(!ok);
+        assert!(ac.close().is_some());
     }
 }

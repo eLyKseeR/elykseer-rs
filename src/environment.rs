@@ -9,6 +9,7 @@ use crate::common::conversion::{i2s, n2i};
 use crate::common::cstdio::{BufferPlain, TAG_SIZE};
 use crate::common::keys::{Key128, Key256};
 use crate::common::nchunks::Nchunks;
+use crate::common::slot::Slot;
 use crate::common::tracer::LogLevel;
 
 // ---------------------------------------------------------------------------
@@ -34,6 +35,13 @@ fn mk_keyinformation(localnchunks: u32) -> Result<KeyInformation, String> {
         localnchunks,
     })
 }
+
+/// The environment after a backup, the block, and the key of an assembly that
+/// was finalised to make room.
+pub type Stored = (
+    EnvironmentWritable,
+    (BlockInformation, Option<(AidT, KeyInformation)>),
+);
 
 // ---------------------------------------------------------------------------
 // EnvironmentWritable
@@ -137,16 +145,9 @@ impl EnvironmentWritable {
         Some((new_env, ki))
     }
 
-    /// Coq: backup
-    pub fn backup(
-        self,
-        _fp: &str,
-        fpos: u64,
-        content: &BufferPlain,
-    ) -> (
-        EnvironmentWritable,
-        (BlockInformation, Option<(AidT, KeyInformation)>),
-    ) {
+    /// Coq: backup. `None`: the content could not be stored; the environment
+    /// is gone and the backup must be aborted.
+    pub fn backup(self, _fp: &str, fpos: u64, content: &BufferPlain) -> Option<Stored> {
         // data is striped over the chunks: logical position i is stored in
         // chunk (i mod n) at offset (i / n); the GCM tag occupies the last
         // tag_len bytes of the last chunk, hence the last tag_len rows
@@ -157,26 +158,29 @@ impl EnvironmentWritable {
             .saturating_sub(TAG_SIZE as u64 * nchunks.to_n());
         let blen = content.buffer_len();
 
+        // a full assembly that cannot be finalised ends the backup: it may
+        // already be encrypted and must not be appended to
         let (ki, env) = if afree < blen {
-            match self.finalise_and_recreate_assembly() {
-                None => (None, self),
-                Some((new_env, ki_pair)) => (Some(ki_pair), new_env),
-            }
+            let (new_env, ki_pair) = self.finalise_and_recreate_assembly()?;
+            (Some(ki_pair), new_env)
         } else {
             (None, self)
         };
 
         let mut buf = env.cur_buffer;
         let (a_new, bi) = assembly::backup(&env.cur_assembly, &mut buf, fpos, content);
+        if bi.blocksize != blen {
+            return None;
+        }
 
-        (
+        Some((
             EnvironmentWritable {
                 cur_assembly: a_new,
                 cur_buffer: buf,
                 econfig: env.econfig,
             },
             (bi, ki),
-        )
+        ))
     }
 }
 
@@ -187,19 +191,20 @@ impl EnvironmentWritable {
 #[derive(Clone)]
 pub struct EnvironmentReadable {
     pub cur_assembly: AssemblyInformation,
-    pub cur_buffer: BufferPlain,
+    /// decrypted, sealed in memory; cloning shares it
+    pub cur_buffer: Slot,
     pub econfig: Arc<Configuration>,
 }
 
 impl EnvironmentReadable {
     /// Coq: initial_environment
-    pub fn initial_environment(c: Arc<Configuration>) -> Self {
+    pub fn initial_environment(c: Arc<Configuration>) -> Option<Self> {
         let (a, b) = assembly_plain_full::create(&c);
-        EnvironmentReadable {
+        Some(EnvironmentReadable {
             cur_assembly: a,
-            cur_buffer: b,
+            cur_buffer: Slot::adopt(b)?,
             econfig: c,
-        }
+        })
     }
 
     /// Coq: restore_assembly — recall an encrypted assembly from disk, decrypt it.
@@ -221,7 +226,7 @@ impl EnvironmentReadable {
 
         Some(EnvironmentReadable {
             cur_assembly: a2,
-            cur_buffer: b2,
+            cur_buffer: Slot::adopt(b2)?,
             econfig: Arc::clone(c),
         })
     }

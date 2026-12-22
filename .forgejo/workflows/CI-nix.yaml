@@ -65,6 +65,9 @@ jobs:
       - name: build project - lxr_restore
         run: cargo build --bin lxr_restore 2>&1
 
+      - name: build project - lxr_keyring
+        run: cargo build --bin lxr_keyring 2>&1
+
       - name: test project with coverage
         run: cargo llvm-cov --no-report 2>&1
 

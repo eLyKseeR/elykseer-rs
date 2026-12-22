@@ -83,12 +83,10 @@ mod writable_tests {
     }
 
     #[test]
-    fn initial_environment_apos_is_header_size() {
+    fn initial_environment_apos_is_zero() {
         let c = test_config();
         let env = EnvironmentWritable::initial_environment(c);
-        // apos should be nchunks - 16 (header bytes copied from ranbuf128)
-        // nchunks=16 → apos = 16 - 16 = 0
-        assert!(env.cur_assembly.apos <= env.cur_assembly.nchunks.to_n());
+        assert_eq!(env.cur_assembly.apos, 0);
     }
 
     #[test]
@@ -150,7 +148,7 @@ mod writable_tests {
             *b = (i % 256) as u8;
         }
 
-        let (env2, (bi, ki)) = env.backup("testfile.dat", 0, &content);
+        let (env2, (bi, ki)) = env.backup("testfile.dat", 0, &content).unwrap();
 
         // No finalisation should have occurred
         assert!(ki.is_none());
@@ -166,12 +164,12 @@ mod writable_tests {
         let env = EnvironmentWritable::initial_environment(c);
 
         let content1 = BufferPlain::buffer_create(100);
-        let (env, (bi1, ki1)) = env.backup("file1.dat", 0, &content1);
+        let (env, (bi1, ki1)) = env.backup("file1.dat", 0, &content1).unwrap();
         assert!(ki1.is_none());
         assert_eq!(bi1.blocksize, 100);
 
         let content2 = BufferPlain::buffer_create(200);
-        let (env, (bi2, ki2)) = env.backup("file2.dat", 100, &content2);
+        let (env, (bi2, ki2)) = env.backup("file2.dat", 100, &content2).unwrap();
         assert!(ki2.is_none());
         assert_eq!(bi2.blocksize, 200);
 
@@ -199,13 +197,14 @@ mod writable_tests {
         let asm_size = assemblysize(&nchunks);
 
         // Fill up most of the assembly
-        let fill_size = asm_size - 32; // leave only 16 bytes free (< 16 + content)
+        // the last 16 rows hold the GCM tag; leave 16 bytes of the capacity free
+        let fill_size = asm_size - 16 * 16 - 16;
         let fill_content = BufferPlain::buffer_create(fill_size);
-        let (env, (_, _)) = env.backup("fill.dat", 0, &fill_content);
+        let (env, (_, _)) = env.backup("fill.dat", 0, &fill_content).unwrap();
 
         // Now backup something that exceeds remaining space → triggers finalise
         let content = BufferPlain::buffer_create(64);
-        let (env2, (bi, ki)) = env.backup("overflow.dat", 0, &content);
+        let (env2, (bi, ki)) = env.backup("overflow.dat", 0, &content).unwrap();
 
         // Should have finalised the previous assembly
         assert!(ki.is_some(), "should have triggered finalise_and_recreate");
@@ -215,6 +214,13 @@ mod writable_tests {
         let _env2 = env2;
 
         cleanup_dir(chunk_dir);
+    }
+
+    #[test]
+    fn a_block_larger_than_an_assembly_is_an_error() {
+        let env = EnvironmentWritable::initial_environment(test_config());
+        let content = BufferPlain::buffer_create(assemblysize(&Nchunks::new(16)));
+        assert!(env.backup("huge.dat", 0, &content).is_none());
     }
 
     #[test]
@@ -234,7 +240,7 @@ mod writable_tests {
 
         // Write some content so apos > 0
         let content = BufferPlain::buffer_create(256);
-        let (env, _) = env.backup("test.dat", 0, &content);
+        let (env, _) = env.backup("test.dat", 0, &content).unwrap();
 
         // Now finalise and recreate
         let result = env.finalise_and_recreate_assembly();
@@ -264,7 +270,7 @@ mod readable_tests {
     #[test]
     fn initial_environment_creates_valid_assembly() {
         let c = test_config();
-        let env = EnvironmentReadable::initial_environment(c);
+        let env = EnvironmentReadable::initial_environment(c).unwrap();
 
         assert_eq!(env.cur_assembly.nchunks.to_positive(), 16);
         let expected_sz = CHUNKSIZE * env.cur_assembly.nchunks.to_n();
@@ -328,7 +334,7 @@ mod round_trip_tests {
             *b = ((i * 7 + 3) % 256) as u8;
         }
 
-        let (env_w, (bi, _)) = env_w.backup("original.dat", 100, &content);
+        let (env_w, (bi, _)) = env_w.backup("original.dat", 100, &content).unwrap();
 
         // Finalise
         let result = env_w.finalise_assembly();
@@ -397,7 +403,7 @@ mod spec_alignment_tests {
         let aid = env.cur_assembly.aid.clone();
         let mut fpos = 0;
         while capacity - env.cur_assembly.apos >= 32768 {
-            let (e, (_, ki)) = env.backup("f", fpos, &pattern(32768, 1));
+            let (e, (_, ki)) = env.backup("f", fpos, &pattern(32768, 1)).unwrap();
             assert!(ki.is_none());
             env = e;
             fpos += 32768;
@@ -405,13 +411,13 @@ mod spec_alignment_tests {
         let rest = capacity - env.cur_assembly.apos;
         assert!(rest > 0);
         let last = pattern(rest, 7);
-        let (env, (last_bi, ki)) = env.backup("f", fpos, &last);
+        let (env, (last_bi, ki)) = env.backup("f", fpos, &last).unwrap();
         assert!(ki.is_none(), "the block fits exactly");
         assert_eq!(last_bi.blockaid, aid);
         assert_eq!(env.cur_assembly.apos, capacity);
 
         // one more byte does not fit: the assembly is finalised
-        let (env, (bi, ki)) = env.backup("f", fpos + rest, &pattern(1, 9));
+        let (env, (bi, ki)) = env.backup("f", fpos + rest, &pattern(1, 9)).unwrap();
         let (fin_aid, ki) = ki.expect("full assembly is finalised");
         assert_eq!(fin_aid, aid);
         assert_ne!(bi.blockaid, aid);
@@ -431,7 +437,7 @@ mod spec_alignment_tests {
         let (c17, dir) = config(17, "localn");
         let env = EnvironmentWritable::initial_environment(Arc::clone(&c17));
         let content = pattern(5000, 3);
-        let (env, (bi, _)) = env.backup("f", 0, &content);
+        let (env, (bi, _)) = env.backup("f", 0, &content).unwrap();
         let (aid, ki) = env.finalise_assembly().expect("finalise");
         assert_eq!(ki.localnchunks, 17);
 
@@ -457,7 +463,7 @@ mod spec_alignment_tests {
     fn finalise_fails_if_a_chunk_cannot_be_written() {
         let (c, dir) = config(16, "partial");
         let env = EnvironmentWritable::initial_environment(Arc::clone(&c));
-        let (env, _) = env.backup("f", 0, &pattern(100, 5));
+        let (env, _) = env.backup("f", 0, &pattern(100, 5)).unwrap();
 
         // chunk 5 exists already: it is not overwritten
         let blocked = chunk_identifier_path(&c, &env.cur_assembly.aid, 5);
@@ -474,7 +480,7 @@ mod spec_alignment_tests {
         let (c, dir) = config(16, "fresh");
         let finalise = || {
             let env = EnvironmentWritable::initial_environment(Arc::clone(&c));
-            let (env, _) = env.backup("f", 0, &pattern(100, 5));
+            let (env, _) = env.backup("f", 0, &pattern(100, 5)).unwrap();
             env.finalise_assembly().expect("finalise")
         };
         let (aid1, ki1) = finalise();

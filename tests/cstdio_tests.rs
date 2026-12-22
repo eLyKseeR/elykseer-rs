@@ -372,35 +372,6 @@ mod encrypt_decrypt_tests {
 }
 
 // ===========================================================================
-// ranbuf128
-// ===========================================================================
-
-#[cfg(test)]
-mod ranbuf128_tests {
-    use super::*;
-
-    #[test]
-    fn ranbuf128_returns_128_bytes() {
-        let b = ranbuf128().unwrap();
-        assert_eq!(b.buffer_len(), 128);
-    }
-
-    #[test]
-    fn ranbuf128_is_not_all_zeros() {
-        let b = ranbuf128().unwrap();
-        assert!(b.data().iter().any(|&x| x != 0));
-    }
-
-    #[test]
-    fn ranbuf128_successive_calls_differ() {
-        let b1 = ranbuf128().unwrap();
-        let b2 = ranbuf128().unwrap();
-        // 128 random bytes from the OS CSPRNG
-        assert_ne!(b1.data(), b2.data());
-    }
-}
-
-// ===========================================================================
 // File I/O: fopen, fclose, fread, fwrite, fflush, ftell, fseek
 // ===========================================================================
 

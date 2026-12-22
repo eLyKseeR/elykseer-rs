@@ -83,7 +83,7 @@ mod backup_block_tests {
     fn backup_block_enqueues() {
         let c = test_config("bb1");
         let p = Processor::prepare(c);
-        let p = p.backup_block(make_wqe("f1", 128));
+        let p = p.backup_block(make_wqe("f1", 128)).unwrap();
         assert_eq!(p.cache.write_queue_len(), 1);
     }
 
@@ -92,7 +92,7 @@ mod backup_block_tests {
         let c = test_config("bb2");
         let mut p = Processor::prepare(c);
         for i in 0..5 {
-            p = p.backup_block(make_wqe(&format!("f{}", i), 64));
+            p = p.backup_block(make_wqe(&format!("f{}", i), 64)).unwrap();
         }
         assert_eq!(p.cache.write_queue_len(), 5);
     }
@@ -118,10 +118,10 @@ mod run_queue_tests {
             qfpos: 0,
             qbuffer: BufferPlain::buffer_create(128),
         };
-        let p = p.backup_block(wqe);
+        let p = p.backup_block(wqe).unwrap();
         assert_eq!(p.cache.write_queue_len(), 1);
 
-        let p = p.run_write_requests();
+        let p = p.run_write_requests().unwrap();
         assert_eq!(p.cache.write_queue_len(), 0);
 
         // fblock store should have the entry
@@ -152,9 +152,9 @@ mod close_tests {
             qfpos: 0,
             qbuffer: BufferPlain::buffer_create(256),
         };
-        let p = p.backup_block(wqe);
-        let p = p.run_write_requests();
-        let p = p.close();
+        let p = p.backup_block(wqe).unwrap();
+        let p = p.run_write_requests().unwrap();
+        let p = p.close().unwrap();
 
         assert!(!p.cache.ackstore.entries.is_empty());
 
@@ -235,7 +235,9 @@ mod file_backup_tests {
         let c = test_config_debug("fb_small");
         let p = Processor::prepare(c);
 
-        let p = p.file_backup(|_| None, |_| Vec::new(), Path::new(test_file));
+        let p = p
+            .file_backup(|_| None, |_| Vec::new(), Path::new(test_file))
+            .unwrap();
 
         // Should have backed up the file — fblock store should have entries
         let blocks = p
@@ -272,17 +274,19 @@ mod file_backup_tests {
         let saved_checksum = fi.fchecksum.clone();
         let saved_fhash = fi.fhash.clone();
 
-        let p = p.file_backup(
-            move |fhash| {
-                if fhash == saved_fhash {
-                    Some(saved_checksum.clone())
-                } else {
-                    None
-                }
-            },
-            |_| Vec::new(),
-            Path::new(test_file),
-        );
+        let p = p
+            .file_backup(
+                move |fhash| {
+                    if fhash == saved_fhash {
+                        Some(saved_checksum.clone())
+                    } else {
+                        None
+                    }
+                },
+                |_| Vec::new(),
+                Path::new(test_file),
+            )
+            .unwrap();
 
         // Dedup should have skipped the file — no blocks stored
         let blocks = p
@@ -311,7 +315,9 @@ mod file_backup_tests {
         let c = test_config_debug("fb_large");
         let p = Processor::prepare(c);
 
-        let p = p.file_backup(|_| None, |_| Vec::new(), Path::new(test_file));
+        let p = p
+            .file_backup(|_| None, |_| Vec::new(), Path::new(test_file))
+            .unwrap();
 
         let fhash = elykseer_lib::common::utilities::file_hash(test_file, &p.config.my_id);
         let blocks = p.cache.acfbstore.find_all(&fhash);
@@ -358,7 +364,9 @@ mod round_trip_tests {
         let p = Processor::prepare(c);
 
         // Backup
-        let p = p.file_backup(|_| None, |_| Vec::new(), Path::new(src_file));
+        let p = p
+            .file_backup(|_| None, |_| Vec::new(), Path::new(src_file))
+            .unwrap();
 
         // Get block info before closing
         let fhash = elykseer_lib::common::utilities::file_hash(src_file, &p.config.my_id);
@@ -372,7 +380,7 @@ mod round_trip_tests {
         assert!(!blocks.is_empty(), "should have blocks after backup");
 
         // Close to finalise
-        let p = p.close();
+        let p = p.close().unwrap();
 
         // Restore
         let (n, _p) = p.file_restore(Path::new(restore_base), Path::new("restored.dat"), &blocks);

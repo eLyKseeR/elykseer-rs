@@ -5,6 +5,7 @@ use crate::common::cstdio::{BufferEncrypted, BufferPlain};
 use crate::common::fsutils::{create_dir_all_mode, dir_mode_for, write_new_file_mode};
 use crate::common::keys::{Key128, Key256};
 use crate::common::nchunks::Nchunks;
+use crate::common::slot::Slot;
 use crate::common::tracer::LogLevel;
 use crate::common::utilities::{is_hex_id, sha3_256};
 
@@ -94,27 +95,15 @@ fn set_apos(a: &AssemblyInformation, apos: u64) -> AssemblyInformation {
 
 pub mod assembly_plain_writable {
     use super::*;
-    use crate::common::cstdio;
 
     pub fn create(c: &Configuration) -> (AssemblyInformation, BufferPlain) {
         let chunks = c.config_nchunks;
-        let mut b = BufferPlain::buffer_create(CHUNKSIZE * chunks.to_n());
-        // The header is padding inside the encrypted region, it protects
-        // nothing; if no random bytes are available it stays zero.
-        let rb = cstdio::ranbuf128().unwrap_or_else(|e| {
-            c.trace
-                .log(LogLevel::Warning, &format!("random assembly header: {}", e));
-            BufferPlain::buffer_create(128)
-        });
-        // header bytes: n_chunks - tag_len, at most the 128 random bytes
-        // available; the tail of tag_len bytes holds the GCM tag
-        let h = (chunks.to_n() - cstdio::TAG_SIZE as u64).min(128);
-        let nb = BufferPlain::copy_sz_pos(&rb, 0, h, &mut b, 0);
+        let b = BufferPlain::buffer_create(CHUNKSIZE * chunks.to_n());
         (
             AssemblyInformation {
                 nchunks: chunks,
                 aid: mkaid(c),
-                apos: nb,
+                apos: 0,
             },
             b,
         )
@@ -299,11 +288,30 @@ pub fn assembly_get_content(src: &BufferPlain, sz: u64, pos: u64, tgt: &mut Buff
     }
 }
 
+/// An assembly a block can be read from: the striped plain buffer or the
+/// sealed slot of the cache.
+pub trait AssemblyContent {
+    /// See `assembly_get_content`.
+    fn content_into(&self, sz: u64, pos: u64, tgt: &mut BufferPlain) -> u64;
+}
+
+impl AssemblyContent for BufferPlain {
+    fn content_into(&self, sz: u64, pos: u64, tgt: &mut BufferPlain) -> u64 {
+        assembly_get_content(self, sz, pos, tgt)
+    }
+}
+
+impl AssemblyContent for Slot {
+    fn content_into(&self, sz: u64, pos: u64, tgt: &mut BufferPlain) -> u64 {
+        self.get_content(sz, pos, tgt)
+    }
+}
+
 /// Coq: restore — extract a block from a full assembly, verifying checksum.
-pub fn restore(b: &BufferPlain, bi: &BlockInformation) -> Option<BufferPlain> {
+pub fn restore(b: &impl AssemblyContent, bi: &BlockInformation) -> Option<BufferPlain> {
     let bsz = bi.blocksize;
     let mut buf = BufferPlain::buffer_create(bsz);
-    let nw = assembly_get_content(b, bsz, bi.blockapos, &mut buf);
+    let nw = b.content_into(bsz, bi.blockapos, &mut buf);
     if nw == bsz {
         let bcksum = buf.calc_checksum();
         if bcksum == bi.bchecksum {

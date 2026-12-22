@@ -30,6 +30,7 @@ mkShell {
     clang
     pkg-config
     cargo-deny
+    gnupg
 
     openssl
     openssl.dev

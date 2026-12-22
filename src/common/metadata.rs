@@ -1,71 +1,61 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::assembly::{BlockInformation, KeyInformation};
 use crate::common::filesupport::FileInformation;
-use crate::common::fsutils::{
-    PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, check_private_file, create_dir_all_mode, write_file_mode,
-};
 use crate::common::keys::{Key128, Key256};
+use crate::common::metacrypt::{MetaDb, RELFILES, RELKEYS};
 use crate::common::utilities::is_hex_id;
 use crate::processor::Processor;
-
-// ---------------------------------------------------------------------------
-// Path helpers
-// ---------------------------------------------------------------------------
-
-/// Extract the hex pair at byte position 2 (chars 4–5) of a hex identifier.
-pub fn hash_third_byte(h: &str) -> &str {
-    if h.len() >= 6 { &h[4..6] } else { "00" }
-}
-
-/// Build a JSON path that avoids exceeding the 255-byte filename limit.
-pub fn safe_json_path(base: &Path, name: &str) -> PathBuf {
-    let filename = format!("{}.json", name);
-    if filename.len() <= 255 {
-        base.join(filename)
-    } else {
-        let split = name.len().saturating_sub(8);
-        let prefix = &name[..split];
-        let suffix = &name[split..];
-        base.join(prefix).join(format!("{}.json", suffix))
-    }
-}
-
-/// Create `dir` (and parents) with mode 0700 and make sure `dir` itself is
-/// 0700 even if it existed before.
-pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    create_dir_all_mode(dir, PRIVATE_DIR_MODE)
-        .map_err(|e| format!("cannot create directory {}: {}", dir.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-            .map_err(|e| format!("cannot set permissions of {}: {}", dir.display(), e))?;
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // JSON documents (relkeys, relfiles); all values are JSON strings
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
-struct VersionJson {
-    major: String,
+pub(crate) struct VersionJson {
+    pub(crate) major: String,
     minor: String,
     build: String,
 }
 
 impl VersionJson {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         VersionJson {
             major: env!("CARGO_PKG_VERSION_MAJOR").to_string(),
             minor: env!("CARGO_PKG_VERSION_MINOR").to_string(),
             build: env!("CARGO_PKG_VERSION_PATCH").to_string(),
+        }
+    }
+}
+
+/// A string that may not be UTF-8, which a file name may be: such bytes are
+/// kept in base64.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Text {
+    Utf8(String),
+    Encoded { base64: String },
+}
+
+impl Text {
+    pub(crate) fn from_bytes(b: &[u8]) -> Self {
+        match std::str::from_utf8(b) {
+            Ok(s) => Text::Utf8(s.to_string()),
+            Err(_) => Text::Encoded {
+                base64: BASE64.encode(b),
+            },
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>, String> {
+        match self {
+            Text::Utf8(s) => Ok(s.into_bytes()),
+            Text::Encoded { base64 } => BASE64
+                .decode(base64)
+                .map_err(|e| format!("invalid base64: {}", e)),
         }
     }
 }
@@ -92,7 +82,7 @@ struct RelKeyJson {
 
 #[derive(Serialize, Deserialize)]
 struct FileInformationJson {
-    fname: String,
+    fname: Text,
     fhash: String,
     fsize: String,
     fowner: String,
@@ -118,7 +108,7 @@ struct RelFileJson {
     blocks: Vec<BlockJson>,
 }
 
-fn parse_num<T: std::str::FromStr>(field: &str, v: &str) -> Result<T, String> {
+pub(crate) fn parse_num<T: std::str::FromStr>(field: &str, v: &str) -> Result<T, String> {
     v.parse::<T>()
         .map_err(|_| format!("invalid value for '{}': {:?}", field, v))
 }
@@ -153,7 +143,7 @@ impl BlockJson {
 impl FileInformationJson {
     fn from_fileinformation(fi: &FileInformation) -> Self {
         FileInformationJson {
-            fname: fi.fname.clone(),
+            fname: Text::Utf8(fi.fname.clone()),
             fhash: fi.fhash.clone(),
             fsize: fi.fsize.to_string(),
             fowner: fi.fowner.clone(),
@@ -163,9 +153,10 @@ impl FileInformationJson {
         }
     }
 
-    fn to_fileinformation(&self) -> Result<FileInformation, String> {
+    fn into_fileinformation(self) -> Result<FileInformation, String> {
         Ok(FileInformation {
-            fname: self.fname.clone(),
+            // a name that is not UTF-8 is only known approximately
+            fname: String::from_utf8_lossy(&self.fname.into_bytes()?).into_owned(),
             fhash: self.fhash.clone(),
             fowner: self.fowner.clone(),
             fsize: parse_num("fsize", &self.fsize)?,
@@ -187,7 +178,7 @@ impl FileInformationJson {
 pub fn parse_relfile_json(json: &str) -> Result<(FileInformation, Vec<BlockInformation>), String> {
     let doc: RelFileJson =
         serde_json::from_str(json).map_err(|e| format!("invalid relfiles JSON: {}", e))?;
-    let fi = doc.fileinformation.to_fileinformation()?;
+    let fi = doc.fileinformation.into_fileinformation()?;
     let blocks = doc
         .blocks
         .iter()
@@ -201,20 +192,21 @@ pub fn parse_blocks_json(json: &str) -> Result<Vec<BlockInformation>, String> {
     parse_relfile_json(json).map(|(_, blocks)| blocks)
 }
 
-/// Read file information and blocks from relfiles/<3rd_byte>/<fhash>.json
+/// File information and blocks of a file. `Ok(None)`: there is no entry.
+/// An error is an entry that cannot be read.
 pub fn read_relfile_json(
-    db_base: &Path,
+    meta: &MetaDb,
     fhash: &str,
-) -> Result<(FileInformation, Vec<BlockInformation>), String> {
+) -> Result<Option<(FileInformation, Vec<BlockInformation>)>, String> {
     if !is_hex_id(fhash) {
         return Err(format!("invalid fhash: {:?}", fhash));
     }
-    let relfiles_dir = db_base.join("relfiles").join(hash_third_byte(fhash));
-    let path = safe_json_path(&relfiles_dir, fhash);
-    let content =
-        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let Some(json) = meta.read(RELFILES, fhash, false)? else {
+        return Ok(None);
+    };
+    let path = meta.entry(RELFILES, fhash).0;
     let (fi, blocks) =
-        parse_relfile_json(&content).map_err(|e| format!("{}: {}", path.display(), e))?;
+        parse_relfile_json(&json).map_err(|e| format!("{}: {}", path.display(), e))?;
     if fi.fhash != fhash {
         return Err(format!(
             "{}: fhash {} does not match the file name",
@@ -222,52 +214,41 @@ pub fn read_relfile_json(
             fi.fhash
         ));
     }
-    Ok((fi, blocks))
+    Ok(Some((fi, blocks)))
 }
 
-/// Read block information from relfiles/<3rd_byte>/<fhash>.json
-pub fn read_blocks_json(db_base: &Path, fhash: &str) -> Result<Vec<BlockInformation>, String> {
-    read_relfile_json(db_base, fhash).map(|(_, blocks)| blocks)
-}
-
-/// All file hashes that have a relfile below `db_base`, sorted.
-pub fn list_relfile_hashes(db_base: &Path) -> Vec<String> {
-    let subdirs = fs::read_dir(db_base.join("relfiles")).into_iter().flatten();
-    let mut hashes: Vec<String> = subdirs
-        .flatten()
-        .flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten())
-        .filter_map(|f| {
-            let name = f.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".json").map(str::to_string)
-        })
-        .filter(|h| is_hex_id(h))
-        .collect();
+/// All file hashes that have a relfile, sorted. The names in the paths are
+/// hidden: the hash is read from the entry.
+pub fn list_relfile_hashes(meta: &MetaDb) -> Result<Vec<String>, String> {
+    let mut hashes = meta
+        .read_all(RELFILES)?
+        .iter()
+        .map(|json| parse_relfile_json(json).map(|(fi, _)| fi.fhash))
+        .collect::<Result<Vec<_>, _>>()?;
     hashes.sort();
-    hashes
+    Ok(hashes)
 }
 
-/// Read key information from relkeys/<3rd_byte>/.../<aid>.json
-/// The key file must not be accessible by group or others.
-pub fn read_key_json(db_base: &Path, aid: &str) -> Result<KeyInformation, String> {
+/// Key information of an assembly. The key file must not be accessible by
+/// group or others. `Ok(None)`: there is no entry.
+pub fn read_key_json(meta: &MetaDb, aid: &str) -> Result<Option<KeyInformation>, String> {
     if !is_hex_id(aid) {
         return Err(format!("invalid aid: {:?}", aid));
     }
-    let relkeys_dir = db_base.join("relkeys").join(hash_third_byte(aid));
-    let path = safe_json_path(&relkeys_dir, aid);
-    check_private_file(&path)?;
-    let mut content =
-        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let doc: Result<RelKeyJson, _> = serde_json::from_str(&content);
-    content.zeroize();
-    let doc = doc.map_err(|e| format!("{}: invalid relkeys JSON: {}", path.display(), e))?;
+    let Some(content) = meta.read(RELKEYS, aid, true)? else {
+        return Ok(None);
+    };
+    let path = meta.entry(RELKEYS, aid).0;
+    let doc: RelKeyJson = serde_json::from_str(&content)
+        .map_err(|e| format!("{}: invalid relkeys JSON: {}", path.display(), e))?;
     let ivec = Key128::from_hex(&doc.keys.ivec).map_err(|e| format!("ivec: {}", e))?;
     let pkey = Key256::from_hex(&doc.keys.pkey).map_err(|e| format!("pkey: {}", e))?;
     let localnchunks = parse_num("localnchunks", &doc.keys.localnchunks)?;
-    Ok(KeyInformation {
+    Ok(Some(KeyInformation {
         ivec,
         pkey,
         localnchunks,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -297,47 +278,12 @@ pub fn format_relfile_json(fi: &FileInformation, blocks: &[&BlockInformation]) -
     serde_json::to_string_pretty(&doc).expect("serialising strings cannot fail")
 }
 
-/// Build a path that avoids exceeding the 255-byte filename limit.
-fn safe_path(base: &Path, name: &str, ext: &str) -> Result<PathBuf, String> {
-    let filename = format!("{}.{}", name, ext);
-    if filename.len() <= 255 {
-        Ok(base.join(filename))
-    } else {
-        let split = name.len().saturating_sub(8);
-        let prefix = &name[..split];
-        let suffix = &name[split..];
-        let dir = base.join(prefix);
-        ensure_private_dir(&dir)?;
-        Ok(dir.join(format!("{}.{}", suffix, ext)))
-    }
-}
-
-/// Write `json` to `<dir>/<name>.json` with mode 0600, directories 0700.
-fn write_private_json(dir: &Path, name: &str, json: &str) -> Result<(), String> {
-    ensure_private_dir(dir)?;
-    let path = safe_path(dir, name, "json")?;
-    write_file_mode(&path, format!("{}\n", json).as_bytes(), PRIVATE_FILE_MODE)
-        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
-}
-
-/// Write one JSON file per assembly key: <db_path>/<myid>/relkeys/<3rd_byte>/<aid>.json
-/// Key files are created with mode 0600, `<db_path>/<myid>` and the
-/// directories below it with mode 0700.
-pub fn output_rel_keys_json(proc: &Processor, dryrun: bool) -> Result<(), String> {
-    let entries = &proc.cache.ackstore.entries;
-    if dryrun {
-        for (_aid, ki) in entries {
-            println!("{}", format_key_json(ki));
-        }
-        return Ok(());
-    }
-    let mybase = Path::new(&proc.config.path_db).join(&proc.config.my_id);
-    ensure_private_dir(&mybase)?;
-    let base = mybase.join("relkeys");
-    for (aid, ki) in entries {
-        let dir = base.join(hash_third_byte(aid));
+/// Store one entry per assembly key. Key files are created with mode 0600,
+/// `<db_path>/<myid>` and the directories below it with mode 0700.
+pub fn output_rel_keys_json(proc: &Processor, meta: &MetaDb) -> Result<(), String> {
+    for (aid, ki) in &proc.cache.ackstore.entries {
         let mut json = format_key_json(ki);
-        let res = write_private_json(&dir, aid, &json);
+        let res = meta.write(RELKEYS, aid, &json);
         json.zeroize();
         res?;
     }
@@ -370,12 +316,12 @@ pub fn consolidate_files(
         .collect()
 }
 
-/// Write one JSON file per backed-up file: <db_path>/<myid>/relfiles/<3rd_byte>/<fhash>.json
+/// Store one entry per backed-up file; with `dryrun` print them instead.
 /// Files are created with mode 0600, directories with mode 0700.
 /// Blocks without file information belong to a file whose backup failed:
 /// no metadata is written for it and an error is returned after the other
 /// files have been written.
-pub fn output_rel_files_json(proc: &Processor, dryrun: bool) -> Result<(), String> {
+pub fn output_rel_files_json(proc: &Processor, meta: &MetaDb, dryrun: bool) -> Result<(), String> {
     let fiset = &proc.cache.acfistore.entries;
     let fbis = consolidate_files(&proc.cache.acfbstore.entries);
 
@@ -402,9 +348,6 @@ pub fn output_rel_files_json(proc: &Processor, dryrun: bool) -> Result<(), Strin
         }
         Ok(())
     } else {
-        let mybase = Path::new(&proc.config.path_db).join(&proc.config.my_id);
-        ensure_private_dir(&mybase)?;
-        let base = mybase.join("relfiles");
         let mut missing = Vec::new();
         for (fhash, bis) in &fbis {
             // the file information added last is the current one
@@ -412,9 +355,8 @@ pub fn output_rel_files_json(proc: &Processor, dryrun: bool) -> Result<(), Strin
                 missing.push(fhash.as_str());
                 continue;
             };
-            let dir = base.join(hash_third_byte(fhash));
             let bis: Vec<&BlockInformation> = bis.iter().collect();
-            write_private_json(&dir, fhash, &format_relfile_json(fi, &bis))?;
+            meta.write(RELFILES, fhash, &format_relfile_json(fi, &bis))?;
         }
         if missing.is_empty() {
             Ok(())

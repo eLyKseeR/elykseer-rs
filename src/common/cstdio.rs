@@ -4,7 +4,7 @@ use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
 
 use super::keys::{Key128, Key256};
-use super::utilities::{fill_random, sha3_256_bytes};
+use super::utilities::sha3_256_bytes;
 
 // ---------------------------------------------------------------------------
 // EncryptionState
@@ -294,17 +294,6 @@ pub fn decrypt(
 
     let len = plaintext.len() as u64;
     Some((len, BufferPlain { data: plaintext }))
-}
-
-// ---------------------------------------------------------------------------
-// ranbuf128
-// ---------------------------------------------------------------------------
-
-/// Coq: ranbuf128 — generate 128 random bytes (OS CSPRNG) as a BufferPlain.
-pub fn ranbuf128() -> Result<BufferPlain, String> {
-    let mut buf = BufferPlain::buffer_create(128);
-    fill_random(&mut buf.data)?;
-    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------

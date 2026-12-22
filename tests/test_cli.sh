@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Command line tests of lxr_backup and lxr_restore: exit codes on success and
+# Command line tests of lxr_backup, lxr_restore and lxr_keyring: exit codes on success and
 # on failure, and that a failed restore leaves no partial file behind.
 # Follows test/test_cli.sh of elykseer-ml.
 #
 #   tests/test_cli.sh [directory with the binaries]
 #
-# Without an argument the release binaries are built and used.
+# Without an argument the release binaries are built and used. Needs gpg.
 
 set -u
 
@@ -13,12 +13,15 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 if [ $# -ge 1 ]; then
   BIN="$(cd "$1" && pwd)"
 else
-  cargo build --release --bin lxr_backup --bin lxr_restore --manifest-path "$PROJECT_DIR/Cargo.toml" || exit 1
+  cargo build --release --bins --manifest-path "$PROJECT_DIR/Cargo.toml" || exit 1
   BIN="$PROJECT_DIR/target/release"
 fi
 
+. "${PROJECT_DIR}/tests/gpg_setup.sh"
+setup_gpg || exit 1
+
 WORK="$(mktemp -d)"
-trap 'chmod -R u+w "${WORK}" 2>/dev/null; rm -rf "${WORK}"' EXIT
+trap 'chmod -R u+w "${WORK}" 2>/dev/null; stop_gpg; rm -rf "${WORK}"' EXIT
 cd "${WORK}"
 
 MYID=clitest
@@ -46,8 +49,8 @@ check() {
 backup()  { "${BIN}/lxr_backup" -x chunks -d db -n 16 -i "${MYID}" "$@"; }
 restore() { "${BIN}/lxr_restore" -x chunks -d db -i "${MYID}" "$@"; }
 nchunkfiles() { find chunks -name '*.lxr' | wc -l | tr -d ' '; }
-relfile_of() { grep -rl "\"fname\": \"$1\"" "db/${MYID}/relfiles"; }
-nblocks() { grep -c '"blockid"' "$(relfile_of "$1")"; }
+keyring() { "${BIN}/lxr_keyring" "$@" -d db; }
+nblocks() { restore -v --verify "$1" | sed -n 's/.*from \([0-9]*\) blocks.*/\1/p'; }
 
 head -c 300000 /dev/urandom > a.bin
 head -c 70000 /dev/urandom > b.bin
@@ -60,8 +63,27 @@ expect 2 "-n without a number is a usage error" "${BIN}/lxr_backup" -x chunks -d
 expect 2 "an option without value is a usage error" "${BIN}/lxr_backup" a.bin -i
 expect 2 "an unknown option is a usage error" "${BIN}/lxr_backup" -i "${MYID}" --frobnicate a.bin
 check "usage errors create no chunks or database" test ! -e chunks -a ! -e db
+expect 0 "a dry run needs no keyring without database" backup -y a.bin
+check "the dry run creates no database" test ! -e db
+rm -rf chunks
+
+echo "lxr_keyring"
+expect 1 "backup without keyring fails" backup a.bin
+expect 2 "keyring without -i is a usage error" keyring init
+expect 1 "one recipient is not enough" keyring init -i "${MYID}" --recipient "${SIGNER}" --recipient "${SIGNER}"
+expect 1 "a name instead of a fingerprint is refused" keyring init -i "${MYID}" --recipient lxr-signer --recipient "${RECOVERY}"
+expect 0 "init" keyring init -i "${MYID}" --recipient "${SIGNER}" --recipient "${RECOVERY}"
+expect 1 "init does not replace a keyring" keyring init -i "${MYID}" --recipient "${SIGNER}" --recipient "${RECOVERY}"
+expect 0 "show" keyring show -i "${MYID}"
+check "show lists both readers" test "$(grep -c '^reader' out.log)" -eq 2
+expect 1 "a keyring signed by another key is refused" keyring show -i "${MYID}" --signer "${RECOVERY}"
+expect 0 "change the recipients" keyring recipients -i "${MYID}" --recipient "${SIGNER}" --recipient "${RECOVERY}"
+mkdir -p db/thief && cp -R "db/${MYID}/keyring" db/thief/
+expect 1 "a keyring copied to another identity is refused" keyring show -i thief
+rm -rf db/thief
 expect 0 "--help" "${BIN}/lxr_backup" --help
 expect 0 "backup of two files" backup a.bin b.bin
+check "no file name in the meta data" test -z "$(grep -rl 'a\.bin' db)"
 check "one assembly of 16 chunks" test "$(nchunkfiles)" -eq 16
 check "chunk files have 262144 bytes" test -z "$(find chunks -name '*.lxr' ! -size 262144c)"
 check "key files are private" test -z "$(find "db/${MYID}/relkeys" -type f -perm +077 2>/dev/null || find "db/${MYID}/relkeys" -type f -perm /077)"
@@ -86,7 +108,7 @@ expect 1 "restore of an existing file fails" restore -o o1 a.bin
 check "the existing file is untouched" cmp -s a.bin o1/a.bin
 expect 2 "restore from a missing database" "${BIN}/lxr_restore" -x chunks -d nodb -i "${MYID}" -o o2 a.bin
 check "no database is created" test ! -e nodb
-expect 2 "restore into a missing output directory" restore -o nodir a.bin
+expect 1 "restore into a missing output directory" restore -o nodir a.bin
 expect 1 "a name with '..' is refused" restore -o o2 ../a.bin
 expect 0 "-n is obsolete and ignored" restore -n 99 -o o2 b.bin
 check "restore with -n is identical" cmp -s b.bin o2/b.bin
@@ -147,6 +169,23 @@ if [ "$(id -u)" -ne 0 ]; then
 else
   echo "  skip  read-only database (running as root)"
 fi
+
+echo "directories and empty files"
+mkdir -p tree/sub o7
+head -c 3000 /dev/urandom > tree/f
+: > tree/sub/empty
+expect 0 "recursive backup of a directory" backup -D tree -R
+expect 0 "restore of a file and an empty file" restore -o o7 tree/f tree/sub/empty
+check "restored file is identical" cmp -s tree/f o7/tree/f
+check "the empty file is restored empty" test -f o7/tree/sub/empty -a ! -s o7/tree/sub/empty
+: > tree/f
+expect 0 "backup of a file that became empty" backup -D tree -R
+mkdir -p o8 && expect 0 "restore of the now empty file" restore -o o8 tree/f
+check "the former content is not restored" test -f o8/tree/f -a ! -s o8/tree/f
+for f in "db/${MYID}/dirs"/*/*.json; do echo '{}' > "$f"; done
+expect 1 "unreadable listings stop the backup" backup -D tree -R
+expect 0 "--repair replaces them" backup --repair -D tree -R
+expect 0 "and the next backup is fine" backup -D tree -R
 
 echo "incremental backup"
 S="abcdefghjknpqrstuvwxyz0123456789"

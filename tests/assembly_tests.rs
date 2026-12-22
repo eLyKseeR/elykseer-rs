@@ -147,6 +147,21 @@ mod assembly_plain_writable_tests {
     use super::*;
 
     #[test]
+    fn create_apos_is_zero() {
+        for nchunks in [16, 32, 145, 256] {
+            let c = Configuration::new(
+                nchunks,
+                "chunks".to_string(),
+                "db".to_string(),
+                "apos".to_string(),
+                Tracer::null_tracer(),
+            );
+            let (info, _) = assembly_plain_writable::create(&c);
+            assert_eq!(info.apos, 0, "nchunks={}", nchunks);
+        }
+    }
+
+    #[test]
     fn create_returns_correct_buffer_size() {
         let c = test_config();
         let (info, buf) = assembly_plain_writable::create(&c);
