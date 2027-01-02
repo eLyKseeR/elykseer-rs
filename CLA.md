@@ -1,6 +1,6 @@
 # eLyKseeR Contributor License Agreement
 
-Version 1.1 — 2026-10-18
+Version 1.2 — 2027-01-02
 
 Thank you for your interest in contributing to eLyKseeR. To clarify the intellectual property rights in contributions, we ask all contributors to sign this Contributor License Agreement ("CLA").
 
@@ -19,8 +19,13 @@ By signing this CLA, you accept and agree to the following terms for your presen
 "Project" means the eLyKseeR software projects owned or managed by the Project Owner, including but not limited to:
 
 * elykseer-ml — <https://github.com/eLyKseeR/elykseer-ml>
+* modelling — <https://github.com/eLyKseeR/modelling>
 * elykseer-cpp — <https://github.com/eLyKseeR/elykseer-cpp>
+* elykseer-rs — <https://github.com/eLyKseeR/elykseer-rs>
 * elykseer-crypto — <https://github.com/eLyKseeR/elykseer-crypto>
+* elykseer-publishing — <https://github.com/eLyKseeR/elykseer-publishing>
+
+and others on: <https://github.com/eLyKseeR>
 
 and their mirrors, including:
 
@@ -51,10 +56,10 @@ If any entity starts patent litigation against You or any other entity (includin
 
 You acknowledge and agree that the Project Owner may distribute the Project and Your Contributions under:
 
-* the GNU General Public License, version 3 or (at the recipient's option) any later version ("GPLv3+"), and/or
+* the open source license stated in the Project's repository, such as the GNU General Public License, version 3 or (at the recipient's option) any later version ("GPLv3+"), the MIT License, or the Apache License, Version 2.0, and/or
 * alternative commercial or proprietary licenses, at the Project Owner's sole discretion.
 
-This dual-licensing model allows the Project Owner to offer commercial licenses to third parties who wish to use the Project without GPLv3 obligations.
+This dual-licensing model allows the Project Owner to offer commercial licenses to third parties who wish to use the Project without the obligations of its open source license.
 
 ### 5. Commitment of the Project Owner
 

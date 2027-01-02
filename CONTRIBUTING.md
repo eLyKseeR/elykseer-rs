@@ -40,7 +40,7 @@ add to your first pull/merge request a commit that appends one line to
 [CONTRIBUTORS.md](CONTRIBUTORS.md), and sign off that commit (`git commit -s`):
 
 ```
-* Full Name <email@example.com> (@forge-username) — CLA v1.1, 2026-10-18
+* Full Name <email@example.com> (@forge-username) — CLA v1.2, 2027-01-02
 ```
 
 Contributing on behalf of your employer? Add the company name after your name,
